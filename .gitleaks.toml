@@ -1,0 +1,7 @@
+# Extends the default Gitleaks rules. Add allowlists here for known false positives.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known test fixtures"
+paths = ['''terraform/.*\.example''']

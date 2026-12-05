@@ -2,9 +2,11 @@
 Intentionally VULNERABLE demo app for DevSecOps practice.
 Never deploy this anywhere real.
 """
+import os
 import sqlite3
 import subprocess
-from flask import Flask, request
+import ipaddress
+from flask import Flask, request, abort
 
 app = Flask(__name__)
 
@@ -25,18 +27,21 @@ def get_db():
 @app.route("/user")
 def get_user():
     name = request.args.get("name", "")
-    # VULN 2: SQL injection (caught by Semgrep / Bandit B608)
-    query = "SELECT * FROM users WHERE name = '" + name + "'"
-    rows = get_db().execute(query).fetchall()
+# FIX 2: Parameterized query - input is never treated as SQL
+    rows = get_db().execute("SELECT * FROM users WHERE name = ?", (name,)).fetchall()
     return {"users": rows}
 
 
 @app.route("/ping")
 def ping():
     host = request.args.get("host", "127.0.0.1")
-    # VULN 3: Command injection (caught by Semgrep / Bandit B602)
-    output = subprocess.check_output("ping -c 1 " + host, shell=True)
-    return output
+     # FIX 3: Validate input + no shell=True + argument list
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        abort(400, "invalid IP address")
+    output = subprocess.run(["ping", "-c", "1", host], capture_output=True, timeout=5)
+    return output.stdout
 
 
 @app.route("/hello")
@@ -47,5 +52,5 @@ def hello():
 
 
 if __name__ == "__main__":
-    # VULN 5: Debug mode + bind to all interfaces (Bandit B201 / B104)
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    # FIX 5: No debug in prod; in containers run behind gunicorn instead
+    app.run(host="127.0.0.1", port=5000, debug=False)

@@ -1,0 +1,138 @@
+# Full DevSecOps pipeline on GitHub Actions - all tools are free / open source.
+# Push this repo to GitHub and open the "Actions" tab to watch it run.
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write   # upload SARIF results to the GitHub "Security" tab
+  packages: write          # push images to GHCR
+  id-token: write          # keyless signing with Cosign (OIDC, no stored keys)
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}/demo-app
+
+jobs:
+  # ---------- STAGE 1: Secrets scanning ----------
+  secrets-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0               # scan full git history, not just the last commit
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------- STAGE 2: SAST (code scanning) ----------
+  sast:
+    runs-on: ubuntu-latest
+    container: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+      - name: Semgrep
+        run: semgrep scan --config p/python --config p/owasp-top-ten --sarif --output semgrep.sarif --error app/
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+
+  bandit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install bandit
+      - name: Bandit (Python security linter)
+        run: bandit -r app/ -ll          # -ll = report medium severity and above
+
+  # ---------- STAGE 3: SCA (dependency scanning) ----------
+  sca:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy filesystem scan (dependencies)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: app/
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true           # only fail on vulns that HAVE a fix
+          exit-code: "1"
+
+  # ---------- STAGE 4: IaC scanning ----------
+  iac-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkov (Terraform + Kubernetes + Dockerfile)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform,kubernetes,dockerfile
+          soft_fail: false
+
+  # ---------- STAGE 5: Build, scan image, SBOM, sign ----------
+  build-and-scan-image:
+    needs: [secrets-scan, sast, bandit, sca, iac-scan]   # security gates must pass first
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -f app/Dockerfile.secure -t $IMAGE:${{ github.sha }} app/
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Generate SBOM (Syft, CycloneDX format)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.IMAGE }}:${{ github.sha }}
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
+
+      - name: Push image to GHCR
+        if: github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker push $IMAGE:${{ github.sha }}
+
+      - uses: sigstore/cosign-installer@v3
+        if: github.ref == 'refs/heads/main'
+
+      - name: Sign image (keyless, Sigstore)
+        if: github.ref == 'refs/heads/main'
+        run: cosign sign --yes $IMAGE:${{ github.sha }}
+
+  # ---------- STAGE 6: DAST (attack the running app) ----------
+  dast:
+    needs: build-and-scan-image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the app
+        run: |
+          docker build -f app/Dockerfile.secure -t demo-app:test app/
+          docker run -d -p 5000:5000 --name demo demo-app:test
+          sleep 5
+      - name: OWASP ZAP baseline scan
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: http://localhost:5000/hello?name=test
+          fail_action: false             # report only at first; turn on later
