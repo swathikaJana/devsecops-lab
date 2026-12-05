@@ -1,0 +1,25 @@
+# INSECURE Kubernetes deployment (caught by Checkov / Trivy config / Kyverno)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-app
+  template:
+    metadata:
+      labels:
+        app: demo-app
+    spec:
+      containers:
+        - name: app
+          image: demo-app:latest          # mutable tag
+          securityContext:
+            privileged: true              # full access to the host
+            runAsUser: 0                  # root
+          env:
+            - name: DB_PASSWORD
+              value: "SuperSecret123!"    # plain-text secret
+          # no resource limits, no probes, writable root filesystem

@@ -1,0 +1,6 @@
+# Intentionally OLD versions with known CVEs (caught by Trivy / pip-audit / Snyk)
+flask==0.12.2
+requests==2.19.1
+pyyaml==5.3
+jinja2==2.10
+werkzeug==0.15.3
