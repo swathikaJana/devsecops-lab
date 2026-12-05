@@ -1,56 +1,70 @@
-# INSECURE Terraform (caught by Checkov / tfsec / Trivy config)
-# You do NOT need an AWS account: scanners read this file, nothing is created.
+# SECURE version (rename to .tf in an empty folder to scan it on its own)
 
-provider "aws" {
-  region = "us-east-1"
-}
-
-# VULN: S3 bucket readable by the whole internet, no encryption, no versioning, no logging
 resource "aws_s3_bucket" "customer_data" {
   bucket = "demo-customer-data-bucket"
 }
 
-resource "aws_s3_bucket_acl" "customer_data" {
-  bucket = aws_s3_bucket.customer_data.id
-  acl    = "public-read"
+resource "aws_s3_bucket_public_access_block" "customer_data" {
+  bucket                  = aws_s3_bucket.customer_data.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
 }
 
-# VULN: SSH open to 0.0.0.0/0 (the whole internet)
+resource "aws_s3_bucket_server_side_encryption_configuration" "customer_data" {
+  bucket = aws_s3_bucket.customer_data.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "aws:kms"
+    }
+  }
+}
+
+resource "aws_s3_bucket_versioning" "customer_data" {
+  bucket = aws_s3_bucket.customer_data.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
 resource "aws_security_group" "web" {
   name        = "web-sg"
-  description = "web"
+  description = "Allow HTTPS from the load balancer only"
 
   ingress {
-    from_port   = 22
-    to_port     = 22
+    description = "HTTPS from corporate network"
+    from_port   = 443
+    to_port     = 443
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = ["10.0.0.0/16"]
   }
 }
 
-# VULN: IMDSv1 allowed (the Capital One attack path), unencrypted root disk
 resource "aws_instance" "web" {
   ami                    = "ami-0abcdef1234567890"
   instance_type          = "t3.micro"
   vpc_security_group_ids = [aws_security_group.web.id]
+  monitoring             = true
+  ebs_optimized          = true
+
+  metadata_options {
+    http_tokens = "required" # IMDSv2 only - blocks the SSRF credential theft path
+  }
+
+  root_block_device {
+    encrypted = true
+  }
 }
 
-# VULN: Wildcard IAM policy - "admin for everything"
 resource "aws_iam_policy" "app" {
   name = "app-policy"
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect   = "Allow"
-      Action   = "*"
-      Resource = "*"
+      Action   = ["s3:GetObject"]
+      Resource = "arn:aws:s3:::demo-customer-data-bucket/*"
     }]
   })
 }
